@@ -61,15 +61,27 @@ def test_answers_carry_no_indentation():
 
 
 def test_argument_schemas_carry_no_titles(tools):
-    """"Chat" next to a property called `chat`, on every argument of every tool."""
-    def titles(node) -> int:
+    """"Chat" next to a property called `chat`, on every argument of every tool.
+
+    Counted the way the schema is read rather than the way it is spelled: under
+    `properties` and `$defs` the keys are the caller's argument names, and one
+    of those names is `title`. Treating it as metadata there deleted the
+    argument, which is what the second half of this asserts against.
+    """
+    def titles(node, names=False) -> int:
         if isinstance(node, dict):
-            return ("title" in node) + sum(titles(v) for v in node.values())
+            if names:
+                return sum(titles(v) for v in node.values())
+            return ("title" in node) + sum(
+                titles(v, names=k in ("properties", "$defs")) for k, v in node.items()
+            )
         if isinstance(node, list):
             return sum(titles(v) for v in node)
         return 0
 
     assert sum(titles(t.parameters) for t in tools.values()) == 0
+    named_title = tools["tg_topic_create"].parameters["properties"]["title"]
+    assert named_title == {"type": "string"}
 
 
 def test_an_optional_argument_is_one_type_not_a_union(tools):

@@ -26,7 +26,7 @@ the code talks to Telegram. Everything else is transport and scaffolding:
 |---|---|---|
 | **`tgagent/core.py`** | 5280 | **core: all account operations, chat resolution, limits** |
 | `tgagent/daemon.py` | 2163 | owner of all sessions, RPC over a unix socket, watcher, filters, digest, waiting, reminders, bot channel |
-| `tgagent/mcp_server.py` | 1663 | 79 tools, each one a single call to the daemon |
+| `tgagent/mcp_server.py` | 1842 | 79 tools, each one a single call to the daemon |
 | `tgagent/index.py` | 670 | local index of the correspondence: sqlite + FTS5, Russian morphology |
 | `tgagent/memory.py` | 234 | chat dossiers: file format, prompt, language-model call |
 | `tgagent/cli.py` | 712 | setup, sign-in, daemon control |
@@ -259,6 +259,12 @@ that, none of which changed what a single tool does:
   registration. Validation is unaffected: it runs against the function's own
   model, so an explicit null still goes through, and an argument where null
   *means* something (`tg_dialogs(archived=None)` — both lists) keeps its union.
+  One thing it may not strip: inside `properties` and `$defs` the keys are the
+  caller's own words, and `tg_topic_create` really does take an argument called
+  `title`. Treating that as metadata deleted the property while leaving the name
+  in `required` — a schema demanding an argument it never describes. It went
+  unnoticed for as long as it did because nothing broke: the daemon still
+  received the argument, only no reader was ever told it existed.
 - **A chat row was mostly defaults.** A list of chats is the widest table here
   and the emptiest: thirty rows of twelve keys, of which `pinned`, `archived`,
   `mentions`, `unread`, `username`, `members` and `last_text` are usually false,
@@ -316,6 +322,52 @@ find. What did buy something was asking for less by default: `tg_history` reads
 twenty messages instead of forty and `tg_unread` three per chat instead of five,
 both of them numbers the caller can raise in the same call. Everything else in a
 big answer is text somebody asked to read.
+
+## What a tool says about itself
+
+Everything above is about spending less. This is the one place where the listing
+was made deliberately more expensive, and it is worth saying why.
+
+`tg_history` and `tg_delete` arrive at a client in the same listing, described in
+the same voice, and nothing in an MCP tool declaration distinguishes reading a
+chat from erasing one except the four booleans the specification calls
+annotations: `readOnlyHint`, `destructiveHint`, `idempotentHint`,
+`openWorldHint`. A host that wants to run reads quietly and stop before a write
+has nothing else to sort by. This server exposes 79 tools over somebody's real
+account, twenty-nine of which write into it, so leaving that unsaid put the work
+of telling them apart on whoever read the names.
+
+`TOOL_HINTS` in `mcp_server.py` gives all four for every tool, including the ones
+the specification would let stay at a default: a host deciding what to warn about
+cannot tell an absent hint from a false one, and directories that consume the
+listing reject a tool where any of the four is missing. The table is a gate
+rather than a default — `annotations_for` raises on a tool that has no line in
+it, so a new tool fails at import instead of shipping a guess, which is the only
+moment somebody is still thinking about what it does.
+
+Two of the four are worth spelling out, because the obvious reading is wrong.
+`read_only` is about the world, not about the network: `tg_summarize` has
+Telegram do work and `tg_view` fetches an image, and neither leaves a trace
+anyone could find afterwards, so both are reads. Saving a file does leave one,
+which is why `tg_download` and `tg_export` are not read-only although they only
+ever read Telegram. And `destructive` is not "important" but "something that was
+there before is gone or replaced": `tg_edit` is destructive because the previous
+text does not come back, while `tg_mute` is not, however much the owner may care
+about it.
+
+Three sets in this repository now answer "does this write", and they are checked
+against each other rather than trusted separately: `daemon.WRITE_METHODS` decides
+what needs a confirmation and what lands in the audit log, `capabilities.WRITE_TOOLS`
+decides what to report as blocked when `TG_ALLOW_WRITE` is off, and `TOOL_HINTS`
+decides what a client is told. Nothing may be read-only in one and a write in
+another; `tests/test_tool_surface.py` asserts it in both directions and names the
+eleven tools that write here but not into Telegram — a download, the local index,
+the default account, the agent's own bot.
+
+Measured: the hints cost 1 975 tokens across 79 tools, taking the listing from
+11 723 to 13 698. That is the largest single addition in this file's history and
+it buys nothing for the agent reading it — it is paid entirely for the host
+standing between the agent and somebody's Telegram account.
 
 ## Invariants that must not be broken
 

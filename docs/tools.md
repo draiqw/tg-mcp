@@ -3,6 +3,17 @@
 79 tools. Each one is a thin wrapper over a core method; all the logic is in
 `tgagent/core.py`.
 
+Every tool declares what it does to the world, in the four booleans MCP calls
+annotations: whether it changes anything (`readOnlyHint`), whether it may
+overwrite or remove something (`destructiveHint`), whether a second identical
+call leaves the same state (`idempotentHint`), and whether it reaches outside
+this installation (`openWorldHint`). All four are given for all 79, so a client
+can tell `tg_history` from `tg_delete` before it runs either. `read_only` there
+means "leaves no trace anyone could find afterwards": `tg_view` and
+`tg_summarize` are reads even though they go out to Telegram, while `tg_download`
+is not, because it writes a file. The table lives in `TOOL_HINTS` in
+`mcp_server.py`, and a tool with no line in it cannot be registered at all.
+
 ## What the agent can do
 
 The agent does not only read the correspondence, it also **looks** at pictures (`tg_view`

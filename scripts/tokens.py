@@ -73,8 +73,14 @@ async def listing() -> dict:
     desc = sum(tok(t.description or "") for t in tools)
     inp = sum(tok(t.input_schema) for t in tools)
     out = sum(tok(t.output_schema) for t in tools if t.output_schema)
+    # The four behaviour hints, counted separately because they are the one part
+    # of this listing bought rather than saved: they exist so a host can warn
+    # before a write, and they are paid for on every tool including the reads.
+    ann = sum(tok(t.annotations.model_dump(by_alias=True, exclude_none=True))
+              for t in tools if t.annotations)
     return {"tools": len(tools), "descriptions": desc, "input_schemas": inp,
-            "output_schemas": out, "total": desc + inp + out}
+            "annotations": ann, "output_schemas": out,
+            "total": desc + inp + ann + out}
 
 
 async def one_call(name: str, args: dict) -> dict | None:
@@ -109,7 +115,8 @@ async def responses() -> dict:
 async def main() -> None:
     lst = await listing()
     print("== listing (paid on every request while the tools are loaded)")
-    for k in ("tools", "descriptions", "input_schemas", "output_schemas", "total"):
+    for k in ("tools", "descriptions", "input_schemas", "annotations",
+              "output_schemas", "total"):
         print(f"   {k:<16}{lst[k]:>8}")
     res = await responses()
     print("\n== one call each, on this account right now, as the client receives it")

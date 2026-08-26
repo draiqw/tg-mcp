@@ -16,6 +16,7 @@ from typing import Any
 import aiohttp
 from mcp.server import MCPServer
 from mcp.server.mcpserver.utilities.types import Image
+from mcp.types import ToolAnnotations
 
 from . import config
 
@@ -55,8 +56,16 @@ AUTOSTART_PAUSE_SEC = 0.3
 _ACCOUNT: str | None = None
 
 
-async def call(method: str, **params: Any) -> Any:
-    """POST one RPC call to the daemon, starting it if it is not up."""
+async def call(method: str, /, **params: Any) -> Any:
+    """POST one RPC call to the daemon, starting it if it is not up.
+
+    The method name is positional-only for a reason that cost a tool: tg_actions
+    takes an argument called `method` (filter the audit by which call was made),
+    and passing it through as a keyword collided with this parameter — every
+    single tg_actions call died with "got multiple values for argument
+    'method'". A `/` costs nothing and makes the name of this parameter private
+    to this function, where a caller's argument can no longer reach it.
+    """
     if not config.SOCKET.exists():
         _try_autostart()
     connector = aiohttp.UnixConnector(path=str(config.SOCKET))
@@ -114,6 +123,156 @@ def j(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
+# --------------------------------------------------------------------------
+# What each tool does to the world
+# --------------------------------------------------------------------------
+
+# MCP lets a tool declare four booleans, and a host reads them before it decides
+# whether to run the call quietly or stop and ask. In a server like this one the
+# question is not academic: tg_history and tg_delete arrive in the same listing,
+# and without the hints a host has nothing to tell them apart by except the name.
+#
+#   read_only    the call changes nothing — neither in Telegram nor on this disk
+#   destructive  it may overwrite or remove something that existed before
+#   idempotent   calling it twice with the same arguments leaves the same state
+#   open_world   it reaches out past this installation (Telegram, a bot, an LLM)
+#
+# All four are spelled out for every tool, including the ones the specification
+# would let us leave at a default. A missing hint and a false one are the same
+# thing to a reader that has to decide what to warn about, and the cost of being
+# explicit is a few tokens in a listing that is read once per session.
+#
+# `read_only` is about the world, not about the network: tg_summarize asks
+# Telegram to do work and tg_view fetches an image, and neither leaves a trace
+# anyone could find afterwards. Saving a file does leave one, which is why
+# tg_download and tg_export are not read-only although they only ever read
+# Telegram.
+
+READS = (True, False, True, True)         # a read that goes out to Telegram
+READS_HERE = (True, False, True, False)   # a read that never leaves this machine
+
+# name: (read_only, destructive, idempotent, open_world)
+TOOL_HINTS: dict[str, tuple[bool, bool, bool, bool]] = {
+    # ---- reading, local -----------------------------------------------------
+    "tg_status": READS_HERE,
+    "tg_accounts": READS_HERE,
+    "tg_events": READS_HERE,
+    "tg_actions": READS_HERE,
+    # ---- reading, Telegram --------------------------------------------------
+    "tg_dialogs": READS,
+    "tg_structure": READS,
+    "tg_folders": READS,
+    "tg_unread": READS,
+    "tg_pending": READS,
+    "tg_history": READS,
+    "tg_history_batch": READS,
+    "tg_media": READS,
+    "tg_view": READS,
+    "tg_transcribe": READS,
+    "tg_translate": READS,
+    "tg_summarize": READS,
+    "tg_stickers": READS,
+    "tg_topics": READS,
+    "tg_admin_log": READS,
+    "tg_invites": READS,
+    "tg_bot_info": READS,
+    "tg_search": READS,
+    "tg_saved_tags": READS,
+    "tg_mentions": READS,
+    "tg_chat_info": READS,
+    "tg_participants": READS,
+    "tg_contacts": READS,
+    "tg_message": READS,
+    "tg_resolve": READS,
+    "tg_common_chats": READS,
+    "tg_person": READS,
+    "tg_drafts": READS,
+    "tg_activity": READS,
+    "tg_limits": READS,
+    "tg_capabilities": READS,
+    "tg_wait": READS,
+    # ---- writing, but only here ---------------------------------------------
+    # Nothing in Telegram moves; what changes is this installation's own state,
+    # and it survives a restart, which is why none of these is read-only.
+    "tg_account_use": (False, False, True, False),
+    "tg_cache_clear": (False, False, True, False),
+    "tg_rules": (False, False, True, False),
+    # ---- writing to disk ----------------------------------------------------
+    # Read-only towards Telegram, but they leave files behind.
+    "tg_download": (False, False, True, True),
+    "tg_download_many": (False, False, True, True),
+    "tg_export": (False, False, True, True),
+    "tg_index": (False, True, False, True),      # action="drop" deletes the index
+    "tg_memory": (False, True, False, True),     # "drop" deletes; "update" rewrites
+    # ---- sending ------------------------------------------------------------
+    # Twice is twice: a second identical call is a second message, which is what
+    # makes all of these non-idempotent.
+    "tg_send": (False, False, False, True),
+    "tg_send_file": (False, False, False, True),
+    "tg_send_location": (False, False, False, True),
+    "tg_send_sticker": (False, False, False, True),
+    "tg_schedule": (False, False, False, True),
+    "tg_poll": (False, False, False, True),
+    "tg_forward": (False, False, False, True),
+    "tg_alert": (False, False, False, True),
+    "tg_ask": (False, False, False, True),
+    "tg_remind": (False, False, False, True),
+    # ---- setting a state ----------------------------------------------------
+    # These put a chat, a message or a setting into a named state; asking for the
+    # state it is already in changes nothing.
+    "tg_draft": (False, False, True, True),
+    "tg_react": (False, False, True, True),
+    "tg_pin_message": (False, False, True, True),
+    "tg_mark_read": (False, False, True, True),
+    "tg_mute": (False, False, True, True),
+    "tg_archive": (False, False, True, True),
+    "tg_pin": (False, False, True, True),
+    "tg_notify": (False, False, True, True),
+    "tg_block": (False, False, True, True),
+    "tg_stories": (False, False, True, True),    # mark_read tells the author
+    "tg_topic_create": (False, False, False, True),
+    "tg_create_group": (False, False, False, True),
+    "tg_invite": (False, False, False, True),
+    # ---- overwriting and removing -------------------------------------------
+    # Destructive in the sense the specification means: something that was there
+    # before is gone or replaced, and the tool cannot put it back.
+    "tg_edit": (False, True, True, True),
+    "tg_delete": (False, True, True, True),
+    "tg_leave": (False, True, True, True),       # delete=true erases the history
+    "tg_moderate": (False, True, True, True),
+    "tg_chat_edit": (False, True, True, True),
+    "tg_topic_edit": (False, True, True, True),
+    "tg_bot_edit": (False, True, True, True),
+    "tg_contact_edit": (False, True, True, True),
+    "tg_folder_edit": (False, True, False, True),
+    "tg_scheduled": (False, True, True, True),   # cancel_ids drops what is queued
+    "tg_sessions": (False, True, False, True),   # terminate logs a device out
+    "tg_click": (False, True, False, True),      # a bot button can do anything
+}
+
+
+def annotations_for(name: str) -> ToolAnnotations:
+    """The four hints for one tool, or a refusal to register it without them.
+
+    Raising here rather than defaulting is the point: a new tool added without a
+    line in the table above fails at import, which is the only moment anybody is
+    still thinking about what that tool does. A default would be a guess, and a
+    guess about `destructive` is exactly the guess a host must not be handed.
+    """
+    if name not in TOOL_HINTS:
+        raise RuntimeError(
+            f"{name} has no line in TOOL_HINTS — say what it does to the world "
+            "(read_only, destructive, idempotent, open_world) before exposing it."
+        )
+    read_only, destructive, idempotent, open_world = TOOL_HINTS[name]
+    return ToolAnnotations(
+        readOnlyHint=read_only,
+        destructiveHint=destructive,
+        idempotentHint=idempotent,
+        openWorldHint=open_world,
+    )
+
+
 def tool(*args: Any, **kwargs: Any):
     """`mcp.tool`, minus the structured half of every answer.
 
@@ -123,9 +282,19 @@ def tool(*args: Any, **kwargs: Any):
     return value that would be the useful half; for a string in a box it is the
     same bytes twice — measured, an exact doubling of every answer the account
     ever returns. The text half is what the model reads.
+
+    It also attaches the four behaviour hints from TOOL_HINTS, so that a tool
+    cannot reach the listing without somebody having said whether it writes.
     """
     kwargs.setdefault("structured_output", False)
-    return mcp.tool(*args, **kwargs)
+
+    def register(fn: Any) -> Any:
+        # Looked up by the function's own name, so the table above stays the one
+        # place the answer lives and cannot drift from the decorator.
+        kwargs.setdefault("annotations", annotations_for(fn.__name__))
+        return mcp.tool(*args, **kwargs)(fn)
+
+    return register
 
 
 # --------------------------------------------------------------------------
@@ -1620,7 +1789,7 @@ def lean_dialogs(rows: Any) -> Any:
     ]
 
 
-def compact_schema(node: Any) -> Any:
+def compact_schema(node: Any, names: bool = False) -> Any:
     """The same argument schema, minus what only a form generator would read.
 
     Pydantic writes a schema meant for building a UI; the reader here is a model
@@ -1637,18 +1806,28 @@ def compact_schema(node: Any) -> Any:
 
     A branch the pattern does not match is returned untouched — a schema this
     does not understand is left alone rather than half-rewritten.
+
+    `names` marks the one place where a key is not a keyword: inside
+    `properties` and `$defs` the keys are the caller's own words, and one of the
+    tools here really does take an argument called `title`. Dropping it as
+    metadata deleted the property while leaving it in `required` — a schema
+    demanding an argument it does not describe. Nothing in this file could catch
+    that, because from the outside the tool went on working: the daemon still
+    received the argument, only no reader was told it existed.
     """
     if isinstance(node, list):
         return [compact_schema(v) for v in node]
     if not isinstance(node, dict):
         return node
+    if names:
+        return {k: compact_schema(v) for k, v in node.items()}
     out = {k: v for k, v in node.items() if k != "title"}
     branches = [b for b in out.get("anyOf", []) if b.get("type") != "null"]
     if len(branches) == 1 and len(out.get("anyOf", [])) == 2 and out.get("default", 0) is None:
         out = {k: v for k, v in out.items() if k not in ("anyOf", "default")} | branches[0]
     if out.get("default", 0) is None:
         out = {k: v for k, v in out.items() if k != "default"}
-    return {k: compact_schema(v) for k, v in out.items()}
+    return {k: compact_schema(v, names=k in ("properties", "$defs")) for k, v in out.items()}
 
 
 for _tool in mcp._tool_manager._tools.values():
