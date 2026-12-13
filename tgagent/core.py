@@ -1746,6 +1746,16 @@ class TelegramService:
             "items": rows,
         }
 
+    async def _download_attachment(self, msg: Any, target: Path) -> dict:
+        path = await self.client.download_media(msg, file=str(target))
+        if not path or not Path(path).is_file():
+            raise ValueError("Download produced no file")
+        size = Path(path).stat().st_size
+        expected = getattr(msg.document, "size", None)
+        if not size or (expected is not None and size != expected):
+            raise ValueError(f"Empty or incomplete download: {path} ({size} bytes)")
+        return {"path": path, "bytes": size}
+
     async def download_many(
         self, chat: Any, message_ids: list, dest: str | None = None
     ) -> dict:
@@ -1763,10 +1773,9 @@ class TelegramService:
                 failed.append({"message_id": None, "error": "no media"})
                 continue
             try:
-                path = await self.client.download_media(msg, file=str(target))
-                size = Path(path).stat().st_size if path else 0
-                total += size
-                saved.append({"message_id": msg.id, "path": path, "bytes": size})
+                item = await self._download_attachment(msg, target)
+                total += item["bytes"]
+                saved.append({"message_id": msg.id, **item})
             except Exception as exc:
                 failed.append({"message_id": msg.id, "error": str(exc)})
         return {
@@ -1787,8 +1796,7 @@ class TelegramService:
                 'download. What the chat has, media(chat=..., kind="media") will show.'
             )
         target = Path(dest).expanduser() if dest else config.DOWNLOADS
-        path = await self.client.download_media(msg, file=str(target))
-        return {"path": path, "bytes": Path(path).stat().st_size if path else 0}
+        return await self._download_attachment(msg, target)
 
     # ---------- one message in detail ----------
 

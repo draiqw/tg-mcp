@@ -46,6 +46,8 @@ def _daemon_hint() -> str:
     )
 
 
+RPC_TIMEOUT_SEC = 120
+MEDIA_TIMEOUT_SEC = 600
 AUTOSTART_TRIES = 30
 AUTOSTART_PAUSE_SEC = 0.3
 
@@ -68,16 +70,27 @@ async def call(method: str, /, **params: Any) -> Any:
     """
     if not config.SOCKET.exists():
         _try_autostart()
+    download = method in {"download", "download_many"}
+    timeout = MEDIA_TIMEOUT_SEC if download or method == "view" else RPC_TIMEOUT_SEC
     connector = aiohttp.UnixConnector(path=str(config.SOCKET))
     try:
         async with aiohttp.ClientSession(
-            connector=connector, timeout=aiohttp.ClientTimeout(total=120)
+            connector=connector, timeout=aiohttp.ClientTimeout(total=timeout)
         ) as sess:
             async with sess.post(
                 "http://tg/call",
                 json={"method": method, "params": params, "account": _ACCOUNT},
             ) as resp:
                 data = await resp.json()
+    except TimeoutError as exc:
+        hint = "Check the result before retrying."
+        if download:
+            dest = params.get("dest") or config.DOWNLOADS
+            hint = f"Check files and sizes in {dest} before retrying missing items."
+        raise RuntimeError(
+            f"Telegram {method} timed out after {timeout}s. "
+            f"The daemon may still be processing the request. {hint}"
+        ) from exc
     except (aiohttp.ClientConnectorError, FileNotFoundError, OSError) as exc:
         raise RuntimeError(f"{_daemon_hint()} ({exc})") from exc
     if not data.get("ok"):
